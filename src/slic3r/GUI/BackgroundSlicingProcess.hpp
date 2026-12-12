@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <string>
 #include <condition_variable>
+#include <atomic>
 #include <mutex>
 
 #include <boost/thread.hpp>
@@ -207,9 +208,13 @@ public:
 		STATE_EXIT,
 		STATE_EXITED,
 	};
-	State 	state() 	const { return m_state; }
-	bool    idle() 		const { return m_state == STATE_IDLE; }
-	bool    running() 	const { return m_state == STATE_STARTED || m_state == STATE_RUNNING || m_state == STATE_FINISHED || m_state == STATE_CANCELED; }
+	State   state() const { return m_state.load(); }
+    bool    idle()  const { return state() == STATE_IDLE; }
+    bool    running() const {
+        const State current = state();
+        return current == STATE_STARTED || current == STATE_RUNNING ||
+               current == STATE_FINISHED || current == STATE_CANCELED;
+    }
     // Returns true if the last step of the active print was finished with success.
     // The "finished" flag is reset by the apply() method, if it changes the state of the print.
     // This "finished" flag does not account for the final export of the output file (.gcode or zipped PNGs),
@@ -217,7 +222,7 @@ public:
     //BBS: improve the finished logic, also judge the m_gcode_result
     //bool    finished() const { return m_print->finished(); }
     bool    finished() const { return m_print->finished() && !m_gcode_result->moves.empty(); }
-    bool    is_internal_cancelled() { return m_internal_cancelled; }
+    bool    is_internal_cancelled() const { return m_internal_cancelled.load(); }
 
     //BBS: add Plater to friend class
     //need to call stop_internal in ui thread
@@ -289,7 +294,9 @@ private:
 	// Mutex and condition variable to synchronize m_thread with the UI thread.
 	std::mutex 		 			m_mutex;
 	std::condition_variable		m_condition;
-	State 						m_state = STATE_INITIAL;
+	// The UI reads status without holding m_mutex. Compound transitions
+	// remain protected by m_mutex; status publication itself must be atomic.
+	std::atomic<State> m_state{STATE_INITIAL};
 	// Incremented on force-cancel (stop() timeout). The background thread checks this
 	// after completing work; if it changed, the thread skips state/event updates.
 	unsigned int				m_task_generation = 0;
@@ -314,7 +321,7 @@ private:
 	//BBS: partplate related
 	GUI::PartPlate* m_current_plate;
 	PrinterTechnology m_printer_tech = ptUnknown;
-	bool m_internal_cancelled = false;
+	std::atomic<bool> m_internal_cancelled{false};
 	bool m_skip_post_process_once = false;
 
     PrintState<BackgroundSlicingProcessStep, bspsCount>   	m_step_state;
