@@ -1739,10 +1739,13 @@ int CLI::run(int argc, char **argv)
     ::setenv("GDK_BACKEND", "x11", /* replace */ true);
 
     ::setenv("WEBKIT_DISABLE_COMPOSITING_MODE", "1", /* replace */ false);
+    perf_mark("startup.linux.renderer_environment_set");
 
     // Also on Linux, we need to tell Xlib that we will be using threads,
     // lest we crash when we fire up GStreamer.
+    perf_mark("startup.linux.xinitthreads.enter");
     XInitThreads();
+    perf_mark("startup.linux.xinitthreads.returned");
 #endif
 
 	// Switch boost::filesystem to utf8.

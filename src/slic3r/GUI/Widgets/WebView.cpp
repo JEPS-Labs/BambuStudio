@@ -25,6 +25,7 @@
 #endif
 #include <wx/uri.h>
 #include "libslic3r/Log.hpp"
+#include "libslic3r/PerfTrace.hpp"
 #if defined(__WIN32__) || defined(__WXMAC__)
 #include "wx/private/jsscriptwrapper.h"
 #endif
@@ -1327,7 +1328,15 @@ wxWebView *WebView::CreateWebView(wxWindow *parent, wxString const &url, wxStrin
         // And the memory: file system
         webView->RegisterHandler(wxSharedPtr<wxWebViewHandler>(new wxWebViewFSHandler("memory")));
 #endif
-        if (!webView->Create(parent, wxID_ANY, url2, wxDefaultPosition, wxDefaultSize, wxBORDER_NONE)) {
+#if defined(__linux__)
+        Slic3r::perf_mark("startup.linux.webview.create.enter");
+#endif
+        const bool created = webView->Create(parent, wxID_ANY, url2, wxDefaultPosition, wxDefaultSize, wxBORDER_NONE);
+#if defined(__linux__)
+        Slic3r::perf_mark(created ? "startup.linux.webview.create.returned"
+                                  : "startup.linux.webview.create.failed");
+#endif
+        if (!created) {
             creation_fault = Slic3r::GUI::WebViewWatcher::Fault::BackendUnavailable;
             log_webview(Slic3r::GUI::WebViewTraceLogger::Stage::L0_BACKEND, name, "create_failed");
             delete webView;
@@ -1363,7 +1372,15 @@ wxWebView *WebView::CreateWebView(wxWindow *parent, wxString const &url, wxStrin
                             "script_message_handler_failed", {},
                             Slic3r::GUI::WebViewTraceLogger::Severity::Warning);
 #else
-            if (!webView->AddScriptMessageHandler("wx"))
+#if defined(__linux__)
+            Slic3r::perf_mark("startup.linux.webview.script_handler.enter");
+#endif
+            const bool handler_added = webView->AddScriptMessageHandler("wx");
+#if defined(__linux__)
+            Slic3r::perf_mark(handler_added ? "startup.linux.webview.script_handler.returned"
+                                             : "startup.linux.webview.script_handler.failed");
+#endif
+            if (!handler_added)
                 log_webview(Slic3r::GUI::WebViewTraceLogger::Stage::L0_BACKEND, webView->GetName(),
                             "script_message_handler_failed", {},
                             Slic3r::GUI::WebViewTraceLogger::Severity::Warning);
