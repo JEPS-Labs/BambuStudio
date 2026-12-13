@@ -126,11 +126,6 @@ BackgroundSlicingProcess::~BackgroundSlicingProcess()
 {
 	this->stop();
 	this->join_background_thread();
-	for (auto &t : m_orphaned_threads) {
-		if (t.joinable())
-			t.detach();
-	}
-	m_orphaned_threads.clear();
 	//BBS: move this logic to part plate
 	//boost::nowide::remove(m_temp_output_path.c_str());
 }
@@ -351,7 +346,6 @@ void BackgroundSlicingProcess::thread_proc()
 		m_state = STATE_RUNNING;
 		//BBS: internal cancel
 		m_internal_cancelled = false;
-		const unsigned int task_gen = m_task_generation;
 		lck.unlock();
 		std::exception_ptr exception;
 #ifdef _WIN32
@@ -361,22 +355,13 @@ void BackgroundSlicingProcess::thread_proc()
 #endif
 		m_print->finalize();
 		lck.lock();
-		if (task_gen != m_task_generation) {
-			// This task was force-canceled by stop() timeout. The thread has been
-			// orphaned and a new thread will be (or has been) created. Exit silently.
-			BOOST_LOG_TRIVIAL(warning) << "task (gen " << task_gen
-			                           << ") was force-canceled (current gen " << m_task_generation
-			                           << "), orphaned thread exiting";
-			lck.unlock();
-			return;
-		}
-		m_state = m_print->canceled() ? STATE_CANCELED : STATE_FINISHED;
-		BOOST_LOG_TRIVIAL(debug) << boost::format("process finished, state %1%, print cancel_status %2%")%state() %m_print->cancel_status();
+		const State completed_state = m_print->canceled() ? STATE_CANCELED : STATE_FINISHED;
+		BOOST_LOG_TRIVIAL(debug) << boost::format("process finished, state %1%, print cancel_status %2%")%completed_state %m_print->cancel_status();
 		if (m_print->cancel_status() != Print::CANCELED_INTERNAL) {
 			// Only post the canceled event, if canceled by user.
 			// Don't post the canceled event, if canceled from Print::apply().
 			SlicingProcessCompletedEvent evt(m_event_finished_id, 0,
-				(m_state == STATE_CANCELED) ? SlicingProcessCompletedEvent::Cancelled :
+				(completed_state == STATE_CANCELED) ? SlicingProcessCompletedEvent::Cancelled :
 				exception ? SlicingProcessCompletedEvent::Error : SlicingProcessCompletedEvent::Finished, exception);
 			BOOST_LOG_TRIVIAL(info) << boost::format("send SlicingProcessCompletedEvent to main, status %1%")%evt.status();
 			wxQueueEvent(GUI::wxGetApp().mainframe->m_plater, evt.Clone());
@@ -386,6 +371,7 @@ void BackgroundSlicingProcess::thread_proc()
 			m_internal_cancelled = true;
 		}
 		m_print->restart();
+		m_state = completed_state;
 		lck.unlock();
 		// Let the UI thread wake up if it is waiting for the background task to finish.
 		m_condition.notify_one();
@@ -503,8 +489,7 @@ void BackgroundSlicingProcess::thread_proc_safe_seh_throw() throw()
 		try {
 			rethrow_seh_exception(win32_seh_catched);
 		} catch (...) {
-			BOOST_LOG_TRIVIAL(warning) << current_exception_message();
-			// wxTheApp->OnUnhandledException();
+			this->report_worker_failure(std::current_exception());
 		}
 	}
 }
@@ -515,8 +500,7 @@ void BackgroundSlicingProcess::thread_proc_safe() throw()
 	try {
 		this->thread_proc();
 	} catch (...) {
-		BOOST_LOG_TRIVIAL(warning) << current_exception_message();
-		// wxTheApp->OnUnhandledException();
+		this->report_worker_failure(std::current_exception());
    	}
 }
 
@@ -527,15 +511,48 @@ void BackgroundSlicingProcess::join_background_thread()
 		// Worker thread has not been started yet.
 		assert(! m_thread.joinable());
 	} else {
-		assert(m_state == STATE_IDLE);
+		assert(m_state == STATE_IDLE || m_state == STATE_EXITED);
 		assert(m_thread.joinable());
 		// Notify the worker thread to exit.
-		m_state = STATE_EXIT;
+		if (m_state != STATE_EXITED)
+			m_state = STATE_EXIT;
 		lck.unlock();
 		m_condition.notify_one();
 		// Wait until the worker thread exits.
 		m_thread.join();
 	}
+}
+
+// A C++ exception escaping initialization/finalization must release every waiter.
+void BackgroundSlicingProcess::report_worker_failure(std::exception_ptr exception) noexcept
+{
+    bool notify_ui = false;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        notify_ui = (m_state == STATE_STARTED || m_state == STATE_RUNNING ||
+                     m_state == STATE_FINISHED) && m_print->cancel_status() != Print::CANCELED_INTERNAL;
+        m_state = STATE_EXITED;
+    }
+    m_condition.notify_all();
+    try {
+        if (notify_ui) {
+            SlicingProcessCompletedEvent evt(m_event_finished_id, 0,
+                SlicingProcessCompletedEvent::Error, exception);
+            wxQueueEvent(GUI::wxGetApp().mainframe->m_plater, evt.Clone());
+        }
+        BOOST_LOG_TRIVIAL(error) << "Background slicing worker exited unexpectedly: " << current_exception_message();
+    } catch (...) {
+        // The worker is already terminal; reporting must not prevent joining it.
+    }
+}
+
+void BackgroundSlicingProcess::wait_for_worker_stop(std::unique_lock<std::mutex>& lock,
+                                                     std::chrono::seconds warning_interval)
+{
+    SlicingWorkerSync::wait_until_stopped(m_condition, lock, warning_interval,
+        [this] { return m_state == STATE_CANCELED || m_state == STATE_FINISHED || m_state == STATE_EXITED; },
+        [] { BOOST_LOG_TRIVIAL(warning) << "Slicing cancellation is taking longer than expected; "
+                                       << "waiting for worker to release print data"; });
 }
 
 bool BackgroundSlicingProcess::start()
@@ -547,8 +564,14 @@ bool BackgroundSlicingProcess::start()
 	}
 
 	std::unique_lock<std::mutex> lck(m_mutex);
-	if (m_state == STATE_INITIAL) {
-		// The worker thread is not running yet. Start it.
+	if (m_state == STATE_EXITED) {
+        // Retire the failed worker before reusing the print.
+        lck.unlock();
+        this->stop();
+        lck.lock();
+    }
+    if (m_state == STATE_INITIAL) {
+        // The worker thread is not running yet. Start it.
 		assert(! m_thread.joinable());
 		m_thread = create_thread([this]{
 #ifdef _WIN32
@@ -558,7 +581,12 @@ bool BackgroundSlicingProcess::start()
 #endif // _WIN32
 		});
 		// Wait until the worker thread is ready to execute the background processing task.
-		m_condition.wait(lck, [this](){ return m_state == STATE_IDLE; });
+		m_condition.wait(lck, [this](){ return m_state == STATE_IDLE || m_state == STATE_EXITED; });
+        if (m_state == STATE_EXITED) {
+            lck.unlock();
+            this->stop();
+            throw Slic3r::RuntimeError("Background slicing worker failed to initialize.");
+        }
 	}
 	assert(m_state == STATE_IDLE || this->running());
 	if (this->running())
@@ -590,34 +618,20 @@ bool BackgroundSlicingProcess::stop()
 		// Cancel any task planned by the background thread on UI thread.
 		cancel_ui_task(m_ui_task);
 		m_print->cancel();
-		// Wait until the background processing stops by being canceled.
-		// Use timed wait to prevent permanent UI freeze when background thread
-		// is stuck in a long/non-interruptible computation (e.g. boost::polygon::construct_voronoi).
-		if (!m_condition.wait_for(lck, std::chrono::seconds(1), [this](){ return m_state == STATE_CANCELED; })) {
-			BOOST_LOG_TRIVIAL(error) << "timed out. "
-			                         << "Force-canceling (generation " << m_task_generation << " -> " << m_task_generation + 1 << "). "
-			                         << "Background thread will be orphaned until its computation completes.";
-			++m_task_generation;
-			// Orphan the stuck thread so start() can create a fresh one.
-			m_orphaned_threads.push_back(std::move(m_thread));
-			m_state = STATE_INITIAL;
-			m_print->restart();
-			m_print->set_cancel_callback([](){});
-			// Notify UI that slicing was canceled so it can clean up (hide progress bar, etc.)
-			SlicingProcessCompletedEvent evt(m_event_finished_id, 0,
-				SlicingProcessCompletedEvent::Cancelled, std::exception_ptr());
-			wxQueueEvent(GUI::wxGetApp().mainframe->m_plater, evt.Clone());
-			BOOST_LOG_TRIVIAL(info) << "exit (force-canceled, thread orphaned)" << std::endl;
-			return true;
-		}
-		// In the "Canceled" state. Reset the state to "Idle".
-		m_state = STATE_IDLE;
-		m_print->set_cancel_callback([](){});
-	} else if (m_state == STATE_FINISHED || m_state == STATE_CANCELED) {
-		// In the "Finished" or "Canceled" state. Reset the state to "Idle".
-		m_state = STATE_IDLE;
-		m_print->set_cancel_callback([](){});
-	}
+        // A timeout is a diagnostic, not permission to reuse worker-owned data.
+        this->wait_for_worker_stop(lck, std::chrono::seconds(1));
+    }
+    if (m_state == STATE_EXITED) {
+        lck.unlock();
+        m_thread.join();
+        lck.lock();
+        m_print->restart();
+        m_print->set_cancel_callback([](){});
+        m_state = STATE_INITIAL;
+    } else if (m_state == STATE_FINISHED || m_state == STATE_CANCELED) {
+        m_state = STATE_IDLE;
+        m_print->set_cancel_callback([](){});
+    }
 	BOOST_LOG_TRIVIAL(info) << "exit"<<std::endl;
 //	m_export_path.clear();
 	return true;
@@ -641,11 +655,10 @@ void BackgroundSlicingProcess::stop_internal()
 {
 	BOOST_LOG_TRIVIAL(info) << "enter"<<std::endl;
 	// m_print->state_mutex() shall be held. Unfortunately there is no interface to test for it.
-	if (m_state == STATE_IDLE)
-		// The worker thread is waiting on m_mutex/m_condition for wake up. The following lock of the mutex would block.
+	if (m_state == STATE_IDLE || m_state == STATE_INITIAL)
 		return;
 	std::unique_lock<std::mutex> lck(m_mutex);
-	assert(m_state == STATE_STARTED || m_state == STATE_RUNNING || m_state == STATE_FINISHED || m_state == STATE_CANCELED);
+	assert(m_state == STATE_STARTED || m_state == STATE_RUNNING || m_state == STATE_FINISHED || m_state == STATE_CANCELED || m_state == STATE_EXITED);
 	if (m_state == STATE_STARTED || m_state == STATE_RUNNING) {
 		// Cancel any task planned by the background thread on UI thread.
 		cancel_ui_task(m_ui_task);
@@ -655,81 +668,59 @@ void BackgroundSlicingProcess::stop_internal()
 		m_print->cancel_internal();
 		// Allow the worker thread to wake up if blocking on a milestone.
 		m_print->state_mutex().unlock();
-		// Wait until the background processing stops by being canceled.
-		// Use timed wait to prevent permanent freeze when background thread is stuck.
-		if (!m_condition.wait_for(lck, std::chrono::seconds(5), [this](){ return m_state == STATE_CANCELED; })) {
-			BOOST_LOG_TRIVIAL(error) << "timed out. "
-			                         << "Force-canceling (generation " << m_task_generation << " -> " << m_task_generation + 1 << ").";
-			++m_task_generation;
-			m_orphaned_threads.push_back(std::move(m_thread));
-			m_print->state_mutex().lock();
-			m_state = STATE_INITIAL;
-			m_print->restart();
-			m_print->set_cancel_callback([](){});
-			BOOST_LOG_TRIVIAL(info) << "exit (force-canceled, thread orphaned)" << std::endl;
-			return;
-		}
-		// Lock it back to be in a consistent state.
-		m_print->state_mutex().lock();
-	}
-	// In the "Canceled" state. Reset the state to "Idle".
-	m_state = STATE_IDLE;
-	m_print->set_cancel_callback([](){});
+        // Print::apply must not mutate data until the old worker is finished.
+        this->wait_for_worker_stop(lck, std::chrono::seconds(5));
+        // Lock it back to be in a consistent state.
+        m_print->state_mutex().lock();
+    }
+    if (m_state == STATE_EXITED) {
+        // No print work remains; stop()/start() will join the exited thread.
+        m_print->restart();
+    } else {
+        m_state = STATE_IDLE;
+    }
+    m_print->set_cancel_callback([](){});
 	BOOST_LOG_TRIVIAL(info) << "exit"<<std::endl;
 }
 
 // Execute task from background thread on the UI thread. Returns true if processed, false if cancelled.
 bool BackgroundSlicingProcess::execute_ui_task(std::function<void()> task)
 {
-	bool running = false;
-	if (m_mutex.try_lock()) {
-		// Cancellation is either not in process, or already canceled and waiting for us to finish.
-		// There must be no UI task planned.
-		assert(! m_ui_task);
-		if (! m_print->canceled()) {
-			running = true;
-			m_ui_task = std::make_shared<UITask>();
-		}
-		m_mutex.unlock();
-	} else {
-		// Cancellation is in process.
-	}
+    std::shared_ptr<UITask> ctx;
+    {
+        std::unique_lock<std::mutex> lock(m_mutex);
+        assert(!m_ui_task);
+        if (m_print->canceled())
+            return false;
+        ctx = std::make_shared<UITask>();
+        m_ui_task = ctx;
+    }
 
-	bool result = false;
-	if (running) {
-		std::shared_ptr<UITask> ctx = m_ui_task;
-		GUI::wxGetApp().mainframe->m_plater->CallAfter([task, ctx]() {
-			// Running on the UI thread, thus ctx->state does not need to be guarded with mutex against ::cancel_ui_task().
-			assert(ctx->state == UITask::Planned || ctx->state == UITask::Canceled);
-			if (ctx->state == UITask::Planned) {
-				task();
-				std::unique_lock<std::mutex> lck(ctx->mutex);
-	    		ctx->state = UITask::Finished;
-	    	}
-	    	// Wake up the worker thread from the UI thread.
-    		ctx->condition.notify_all();
-	    });
-
-	    {
-			std::unique_lock<std::mutex> lock(ctx->mutex);
-	    	ctx->condition.wait(lock, [&ctx]{ return ctx->state == UITask::Finished || ctx->state == UITask::Canceled; });
-	    }
-	    result = ctx->state == UITask::Finished;
-		m_ui_task.reset();
-	}
-
-	return result;
+    // Clear publication under the same mutex used by cancellation, even on error.
+    auto clear_task = [this, &ctx] {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_ui_task == ctx)
+            m_ui_task.reset();
+    };
+    try {
+        GUI::wxGetApp().mainframe->m_plater->CallAfter([task = std::move(task), ctx] {
+            ctx->run(task);
+        });
+        const bool result = ctx->wait();
+        clear_task();
+        return result;
+    } catch (...) {
+        ctx->cancel();
+        clear_task();
+        throw;
+    }
 }
 
 // To be called on the UI thread from ::stop() and ::stop_internal().
 void BackgroundSlicingProcess::cancel_ui_task(std::shared_ptr<UITask> task)
 {
-	if (task) {
-		std::unique_lock<std::mutex> lck(task->mutex);
-		task->state = UITask::Canceled;
-		lck.unlock();
-		task->condition.notify_all();
-	}
+    if (task)
+        task->cancel();
 }
 
 bool BackgroundSlicingProcess::empty() const
@@ -1001,10 +992,16 @@ void BackgroundSlicingProcess::prepare_upload()
 // Executed by the background thread, to start a task on the UI thread.
 ThumbnailsList BackgroundSlicingProcess::render_thumbnails(const ThumbnailsParams &params)
 {
-	ThumbnailsList thumbnails;
-	if (m_thumbnail_cb)
-		this->execute_ui_task([this, &params, &thumbnails](){ thumbnails = m_thumbnail_cb(params); });
-	return thumbnails;
+    if (!m_thumbnail_cb)
+        return {};
+    // A queued callback can outlive cancellation, including reentrant cancellation
+    // on the UI thread. Never let it reference the worker's stack or this object.
+    auto thumbnails = std::make_shared<ThumbnailsList>();
+    if (this->execute_ui_task([cb = m_thumbnail_cb, params, thumbnails] {
+            *thumbnails = cb(params);
+        }))
+        return std::move(*thumbnails);
+    return {};
 }
 
 }; // namespace Slic3r

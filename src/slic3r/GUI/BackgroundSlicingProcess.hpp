@@ -17,6 +17,7 @@
 #include "slic3r/Utils/PrintHost.hpp"
 #include "libslic3r/GCode/GCodeProcessor.hpp"
 #include "PartPlate.hpp"
+#include "SlicingWorkerSync.hpp"
 
 namespace boost { namespace filesystem { class path; } }
 
@@ -160,6 +161,7 @@ public:
 	bool start();
 	// Cancel the background processing. Returns false if the background processing was not running.
 	// A stopped background processing may be restarted with start().
+	// This is a synchronous ownership barrier: no worker may access print data after it returns.
 	bool stop();
 	// Cancel the background processing and reset the print. Returns false if the background processing was not running.
 	// Useful when the Model or configuration is being changed drastically.
@@ -241,6 +243,8 @@ private:
 	void 			thread_proc_safe_seh_throw() throw();
 #endif // _WIN32
 	void 	join_background_thread();
+	void    report_worker_failure(std::exception_ptr exception) noexcept;
+	void    wait_for_worker_stop(std::unique_lock<std::mutex>& lock, std::chrono::seconds warning_interval);
 	// To be called by Print::apply() through the Print::m_cancel_callback to stop the background
 	// processing before changing any data of running or finalized milestones.
 	// This function shall not trigger any UI update through the wxWidgets event.
@@ -288,32 +292,14 @@ private:
 	// Thread, on which the background processing is executed. The thread will always be present
 	// and ready to execute the slicing process.
 	boost::thread		 		m_thread;
-	// Threads orphaned by force-cancel (stop() timeout). They continue running until
-	// their computation finishes, then exit silently. Detached in the destructor.
-	std::vector<boost::thread>	m_orphaned_threads;
 	// Mutex and condition variable to synchronize m_thread with the UI thread.
 	std::mutex 		 			m_mutex;
 	std::condition_variable		m_condition;
 	// The UI reads status without holding m_mutex. Compound transitions
 	// remain protected by m_mutex; status publication itself must be atomic.
 	std::atomic<State> m_state{STATE_INITIAL};
-	// Incremented on force-cancel (stop() timeout). The background thread checks this
-	// after completing work; if it changed, the thread skips state/event updates.
-	unsigned int				m_task_generation = 0;
-
-	// For executing tasks from the background thread on UI thread synchronously (waiting for result) using wxWidgets CallAfter().
-	// When the background proces is canceled, the UITask has to be invalidated as well, so that it will not be
-	// executed on the UI thread referencing invalid data.
-    struct UITask {
-        enum State {
-            Planned,
-            Finished,
-            Canceled,
-        };
-        State  					state = Planned;
-        std::mutex 				mutex;
-    	std::condition_variable	condition;
-    };
+	// UI task completion/cancellation is synchronized independently of m_mutex.
+    using UITask = SlicingWorkerSync::UITask;
     // Only one UI task may be planned by the background thread to be executed on the UI thread, as the background
     // thread is blocking until the UI thread calculation finishes.
     std::shared_ptr<UITask> 	m_ui_task;
