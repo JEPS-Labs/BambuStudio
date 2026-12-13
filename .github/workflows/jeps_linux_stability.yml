@@ -1,0 +1,75 @@
+name: JEPS Linux stability build
+
+# Never run this experimental build against master or publish a release.
+on:
+  push:
+    branches: [jeps/linux-stability]
+    paths:
+      - 'src/**'
+      - 'deps/**'
+      - 'tests/linux_stability/**'
+      - 'scripts/linux_stability_launch.sh'
+      - 'BuildLinux.sh'
+      - 'CMakeLists.txt'
+      - 'version.inc'
+      - '.github/workflows/jeps_linux_stability.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: jeps-linux-stability-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-ubuntu-24:
+    if: github.ref == 'refs/heads/jeps/linux-stability'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          lfs: true
+          persist-credentials: false
+
+      - name: Standalone regression tests
+        run: |
+          for test in tests/linux_stability/test_*.py; do
+            python3 "$test"
+          done
+
+      - name: Install upstream Linux build prerequisites
+        run: |
+          sudo ./BuildLinux.sh -ur
+          sudo chown -R "$USER" "$GITHUB_WORKSPACE"
+
+      - name: Cache compiled dependencies
+        id: deps
+        uses: actions/cache@v5
+        with:
+          path: deps/build/destdir
+          key: jeps-ubuntu-24.04-deps-${{ hashFiles('deps/**', 'BuildLinux.sh') }}
+
+      - name: Build dependencies
+        if: steps.deps.outputs.cache-hit != 'true'
+        run: ./BuildLinux.sh -dr
+
+      - name: Compile development AppImage with debug symbols
+        run: ./BuildLinux.sh -isr -y RelWithDebInfo
+
+      - name: Retain experimental binary for isolated testing
+        uses: actions/upload-artifact@v6
+        with:
+          name: jeps-linux-stability-ubuntu-24.04-${{ github.sha }}
+          path: build/BambuStudio_ubu64.AppImage
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Retain matching diagnostic symbols
+        uses: actions/upload-artifact@v6
+        with:
+          name: jeps-linux-stability-symbols-${{ github.sha }}
+          path: build/bambu-studio.debug.tar.gz
+          if-no-files-found: warn
+          retention-days: 3
