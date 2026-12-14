@@ -46,7 +46,7 @@ jobs:
 
       - name: Cache compiled dependencies
         id: deps
-        uses: actions/cache@v5
+        uses: actions/cache/restore@v5
         with:
           path: deps/build/destdir
           key: jeps-ubuntu-24.04-deps-${{ hashFiles('deps/**', 'BuildLinux.sh') }}
@@ -55,8 +55,69 @@ jobs:
         if: steps.deps.outputs.cache-hit != 'true'
         run: ./BuildLinux.sh -dr
 
+      # Save completed dependencies before the application build: a compiler
+      # failure should not force the next attempt to rebuild all dependencies.
+      - name: Save compiled dependencies
+        if: steps.deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: deps/build/destdir
+          key: ${{ steps.deps.outputs.cache-primary-key }}
+
       - name: Compile development AppImage with debug symbols
-        run: ./BuildLinux.sh -isr -y RelWithDebInfo
+        # Large C++ translation units plus debug symbols can exhaust a runner
+        # when many compile jobs execute simultaneously.
+        env:
+          CMAKE_BUILD_PARALLEL_LEVEL: '2'
+        run: |
+          set -o pipefail
+          ./BuildLinux.sh -isfr -y RelWithDebInfo 2>&1 | tee "$RUNNER_TEMP/jeps-compile.log"
+
+      - name: Report compiler failure
+        if: failure()
+        run: |
+          python3 - <<'PYTHON'
+          import os
+          import re
+          from collections import deque
+          from pathlib import Path
+
+          path = Path(os.environ["RUNNER_TEMP"]) / "jeps-compile.log"
+          if not path.exists():
+              print("No application compilation log was produced.")
+              raise SystemExit(0)
+          pattern = re.compile(
+              r"fatal error:|(?:^|\s)error:|FAILED:|CMake Error|"
+              r"Killed|No space left|undefined reference|ninja: build stopped|"
+              r"cmake: command not found|Permission denied", re.IGNORECASE)
+          errors = deque(maxlen=25)
+          tail = deque(maxlen=60)
+          with path.open(errors="replace") as log:
+              for line in log:
+                  line = line.rstrip()[:1500]
+                  tail.append(line)
+                  if pattern.search(line):
+                      errors.append(line)
+          report = "Compiler error excerpts:\n" + "\n".join(errors) + "\n\nFinal output:\n" + "\n".join(tail)
+          report_path = Path(os.environ["RUNNER_TEMP"]) / "jeps-compile-error.txt"
+          report_path.write_text(report + "\n")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              summary.write("## Application compilation diagnostics\n\n")
+              summary.write("~~~text\n" + report.replace("~~~", "") + "\n~~~\n")
+          # Annotations also show on the run page without downloading a huge log.
+          message = "\n".join(list(errors)[-8:] or list(tail)[-5:])[:6000]
+          message = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+          print("::error title=JEPS compiler diagnostic::" + message)
+          PYTHON
+
+      - name: Retain compact compiler failure report
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: jeps-linux-compiler-error-${{ github.sha }}
+          path: ${{ runner.temp }}/jeps-compile-error.txt
+          if-no-files-found: ignore
+          retention-days: 3
 
       - name: Retain experimental binary for isolated testing
         uses: actions/upload-artifact@v6
