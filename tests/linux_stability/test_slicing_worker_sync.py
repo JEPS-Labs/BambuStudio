@@ -8,6 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 HARNESS = r'''
 #include "slic3r/GUI/SlicingWorkerSync.hpp"
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <memory>
@@ -41,6 +42,37 @@ int main() {
         assert(stopped && warnings >= 2);
     }
     worker.join();
+
+    // Helio and the main UI wait on the same condition. The atomic
+    // interface must accept the published state and both waiters must
+    // observe terminal publication, even when the worker exits on error.
+    enum class SliceState { Initial, Started, Running, Finished, Canceled, Exited };
+    for (auto terminal : {SliceState::Finished, SliceState::Canceled, SliceState::Exited}) {
+        std::atomic<SliceState> state{SliceState::Running};
+        std::mutex shared_mutex;
+        std::condition_variable shared_cv;
+        std::condition_variable ready_cv;
+        int waiters = 0;
+        auto waiter = [&] {
+            std::unique_lock<std::mutex> lock(shared_mutex);
+            ++waiters;
+            ready_cv.notify_one();
+            const SliceState observed = wait_for_state(shared_cv, lock, state,
+                [](SliceState current) {
+                    return current != SliceState::Started && current != SliceState::Running;
+                });
+            assert(observed == terminal);
+        };
+        std::thread helio(waiter), gui(waiter);
+        {
+            std::unique_lock<std::mutex> lock(shared_mutex);
+            ready_cv.wait(lock, [&] { return waiters == 2; });
+            state.store(terminal);
+        }
+        shared_cv.notify_all();
+        helio.join();
+        gui.join();
+    }
 
     // A queued callback canceled before execution cannot run later.
     UITask queued;
@@ -98,6 +130,12 @@ int main() {
 
 
 def main():
+    # Guard the actual Helio declarations and definitions, not just the
+    # generic helper: a stale State& interface previously broke the full build.
+    for name in ("HelioDragon.hpp", "HelioDragon.cpp"):
+        source = (ROOT / "src/slic3r/Utils" / name).read_text()
+        assert source.count("const std::atomic<BackgroundSlicingProcess::State>& slicing_state") == 2
+        assert "BackgroundSlicingProcess::State&" not in source
     with tempfile.TemporaryDirectory() as directory:
         source = Path(directory, "slicing_sync.cpp")
         binary = Path(directory, "test")
@@ -108,7 +146,7 @@ def main():
         ], check=True)
         for _ in range(25):
             subprocess.run([binary], check=True, timeout=5)
-    print("PASS: delayed stop, callback completion/error/cancellation, and shared lifetime (25 repetitions)")
+    print("PASS: delayed stop, atomic state handoff, shared waiters, callback completion/error/cancellation, and shared lifetime (25 repetitions)")
 
 
 if __name__ == "__main__":

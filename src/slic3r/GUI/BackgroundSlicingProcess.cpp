@@ -332,7 +332,7 @@ void BackgroundSlicingProcess::thread_proc()
 	// Let the caller know we are ready to run the background processing task.
 	m_state = STATE_IDLE;
 	lck.unlock();
-	m_condition.notify_one();
+	m_condition.notify_all();
 	for (;;) {
 		//BBS: sometimes the state has already been set in the start function
 		//assert(m_state == STATE_IDLE || m_state == STATE_CANCELED || m_state == STATE_FINISHED || m_state == STATE_STARTED);
@@ -374,11 +374,12 @@ void BackgroundSlicingProcess::thread_proc()
 		m_state = completed_state;
 		lck.unlock();
 		// Let the UI thread wake up if it is waiting for the background task to finish.
-		m_condition.notify_one();
+		m_condition.notify_all();
 		// Let the UI thread see the result.
 	}
 	m_state = STATE_EXITED;
 	lck.unlock();
+	m_condition.notify_all();
 	// End of the background processing thread. The UI thread should join m_thread now.
 }
 
@@ -517,7 +518,7 @@ void BackgroundSlicingProcess::join_background_thread()
 		if (m_state != STATE_EXITED)
 			m_state = STATE_EXIT;
 		lck.unlock();
-		m_condition.notify_one();
+		m_condition.notify_all();
 		// Wait until the worker thread exits.
 		m_thread.join();
 	}
@@ -597,7 +598,7 @@ bool BackgroundSlicingProcess::start()
 	m_state = STATE_STARTED;
 	m_print->set_cancel_callback([this](){ this->stop_internal(); });
 	lck.unlock();
-	m_condition.notify_one();
+	m_condition.notify_all();
 	return true;
 }
 

@@ -2384,7 +2384,7 @@ void HelioBackgroundProcess::set_state(State state)
 
 bool HelioBackgroundProcess::helio_thread_start(std::mutex&                                slicing_mutex,
                                                  std::condition_variable&                   slicing_condition,
-                                                 BackgroundSlicingProcess::State&           slicing_state,
+                                                 const std::atomic<BackgroundSlicingProcess::State>& slicing_state,
                                                  std::unique_ptr<GUI::NotificationManager>& notification_manager)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
@@ -2450,19 +2450,23 @@ void HelioBackgroundProcess::clear_helio_file_cache()
 
 void HelioBackgroundProcess::helio_threaded_process_start(std::mutex&                                slicing_mutex,
                                                           std::condition_variable&                   slicing_condition,
-                                                          BackgroundSlicingProcess::State&           slicing_state,
+                                                          const std::atomic<BackgroundSlicingProcess::State>& slicing_state,
                                                           std::unique_ptr<GUI::NotificationManager>& notification_manager)
 {
     set_state(STATE_RUNNING);
 
     std::unique_lock<std::mutex> slicing_lck(slicing_mutex);
-    slicing_condition.wait(slicing_lck, [this, &slicing_state]() {
-        return slicing_state == BackgroundSlicingProcess::STATE_FINISHED || slicing_state == BackgroundSlicingProcess::STATE_CANCELED ||
-               slicing_state == BackgroundSlicingProcess::STATE_IDLE;
-    });
+    // The slicer publishes its state atomically. Snapshot the state while holding
+    // its mutex, and never wait indefinitely for a worker that has exited.
+    using SlicingState = BackgroundSlicingProcess::State;
+    const auto state = SlicingWorkerSync::wait_for_state(slicing_condition, slicing_lck, slicing_state,
+        [](SlicingState current) {
+            return current != BackgroundSlicingProcess::STATE_STARTED &&
+                   current != BackgroundSlicingProcess::STATE_RUNNING;
+        });
     slicing_lck.unlock();
 
-    if ((slicing_state == BackgroundSlicingProcess::STATE_FINISHED || slicing_state == BackgroundSlicingProcess::STATE_IDLE) &&
+    if ((state == BackgroundSlicingProcess::STATE_FINISHED || state == BackgroundSlicingProcess::STATE_IDLE) &&
         !was_canceled()) {
         wxPostEvent(GUI::wxGetApp().plater(), HelioActionEvent(GUI::EVT_HELIO_PROCESSING_STARTED, 0, helio_worker_generation));
 

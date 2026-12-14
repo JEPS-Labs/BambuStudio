@@ -56,6 +56,8 @@ This creates an explicit interleaving where two workers can operate on shared pr
 
 Concurrent plain reads/writes are undefined behavior in C++. The patch makes status/cancellation publication atomic and snapshots state once in `running()`, keeping existing mutex protection for compound transitions. This is a narrow correction; it does not make shared print/results access safe or resolve A-01. Full application compile and ThreadSanitizer (TSan) validation pending.
 
+**Compile integration follow-up:** GitHub build #2 completed dependencies but failed in two Plater call sites passing the newly atomic state to Helio’s old non-const enum-reference signature. The Helio declarations and definitions now accept a read-only atomic reference and snapshot the state under the existing mutex. Because Helio shares the slicing condition variable with the GUI and worker, notifications now wake all waiters, and an exited slicer is no longer treated as an indefinitely pending Helio request. Added an atomic handoff/multiple-waiter regression; linked application verification remains pending.
+
 ### A-03 — High: download dialog can wait on an already exited worker
 
 **Confidence: high, source-proven missing completion and shared-state race.**

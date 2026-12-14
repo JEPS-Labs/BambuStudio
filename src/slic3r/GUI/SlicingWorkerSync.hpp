@@ -1,6 +1,7 @@
 #ifndef SLIC3R_GUI_SLICING_WORKER_SYNC_HPP
 #define SLIC3R_GUI_SLICING_WORKER_SYNC_HPP
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <exception>
@@ -20,6 +21,21 @@ void wait_until_stopped(std::condition_variable& condition,
         // Diagnostics must not break the ownership barrier.
         try { warn(); } catch (...) {}
     }
+}
+
+// Read a consistent terminal snapshot under the caller's existing mutex.
+template<class State, class Predicate>
+State wait_for_state(std::condition_variable& condition,
+                     std::unique_lock<std::mutex>& lock,
+                     const std::atomic<State>& published_state,
+                     Predicate ready)
+{
+    State observed = published_state.load();
+    condition.wait(lock, [&] {
+        observed = published_state.load();
+        return ready(observed);
+    });
+    return observed;
 }
 
 // Shared by the worker and queued UI callback. The callback must own its
